@@ -149,7 +149,7 @@ def pooled_fit(data: dict, y_key: str):
     s = np.concatenate([data[c]["signal_share"] for c in CODES])
     y = np.concatenate([data[c][y_key] for c in CODES])
     is_color = np.concatenate([[c == "color"] * len(data[c]["signal_share"]) for c in CODES]).astype(float)
-    ok = np.isfinite(y) & (y > 0)
+    ok = np.isfinite(y) & (y > 0) & np.isfinite(s) & (s > 0) #T.S 11/20/26 added & np.isfinite(s) & (s > 0) because i was getting s values as 0, too, causing problems with the log
     x, y, is_color = np.log(s[ok]), np.log(y[ok]), is_color[ok]
     A = np.c_[np.ones_like(x), x]
     b, *_ = np.linalg.lstsq(A, y, rcond=None)
@@ -173,9 +173,12 @@ def summarize(data: dict):
         print(f"  {key:13s} ~ s^{f['slope']:+.2f}  rho {f['rho']:+.2f}  R2 {f['r2']:.2f}  "
               f"code term x{f['code_factor']:.2f} (R2 {f['r2_with_code']:.2f})  n={f['n']}")
 
-
+#T.S 11/20/26 added style elements for 4.8.8 and 4.6.12 color codes
 STYLE = {"surface": dict(color="C0", marker="o", label="Surface code"),
-         "color": dict(color="C1", marker="s", label="Color code")}
+         "color": dict(color="C1", marker="s", label="Color code"),
+         "color488": dict(color="C2", marker="d", label="4.8.8 Color code"),
+         "color4612": dict(color="C3", marker="*", label="4.6.12 Color code")
+         }
 
 
 def plot(data: dict, path: str):
@@ -213,7 +216,12 @@ def plot(data: dict, path: str):
             ok = np.isfinite(y)
             ax.scatter(np.array(d["signal_share"])[ok], y[ok], s=16, alpha=0.6, **STYLE[code])
         f = pooled_fit(data, key)
-        xs = np.geomspace(min(min(data[c]["signal_share"]) for c in CODES), max(max(data[c]["signal_share"]) for c in CODES))
+
+        #xs = np.geomspace(min(min(data[c]["signal_share"]) for c in CODES), max(max(data[c]["signal_share"]) for c in CODES))
+        #T.S 11/20/26 the below was added to fix an error: "geometric sequence cannot include zero"
+        pos = lambda c: [v for v in data[c]["signal_share"] if v > 0]
+        xs = np.geomspace(min(min(pos(c)) for c in CODES), max(max(pos(c)) for c in CODES))
+
         ax.plot(xs, np.exp(f["intercept"]) * xs ** f["slope"], color="black", lw=1.5,
                 label=f"fit $\\propto s^{{{f['slope']:.2f}}}$")
         ax.set_xscale("log")
@@ -253,8 +261,8 @@ def plot_by_type(data: dict, path: str):
         med = np.median(s)
         ax.plot([med, med], [k - 0.32, k + 0.32], color="black", lw=2)
     ax.set_xscale("log")
-    ax.set_yticks([0, 1], ["Surface", "Color"])
-    ax.set_ylim(-0.5, 1.5)
+    ax.set_yticks([0, 1, 2, 3], ["Surface", "Color", "4.8.8 Color", "4.6.12 Color"])
+    ax.set_ylim(-0.5, len(CODES) - 0.5) #T.S. 11/20/26 changed the upper ylim to be able to see all the added codes
     ax.set_xlabel("Signal share $s_i$")
     ax.set_title("Signal share per parameter")
     ax.grid(True, alpha=0.3)

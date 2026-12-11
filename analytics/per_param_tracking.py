@@ -44,10 +44,11 @@ from scipy.stats import spearmanr
 from code_envs.surface_code_env import RotatedSurfaceCodeEnv
 from code_envs.color_code_env import ColorCodeEnv
 from code_envs.color_code_env import ColorCode488Env
+from code_envs.color_code_env import ColorCode4612Env
 from analytics.normalization import normalize, param_scales
 from run_experiment import SHOTS_PER_EPOCH_REF, make_agent, run_trial
 
-CODES = {"surface": RotatedSurfaceCodeEnv, "color": ColorCodeEnv, "color488" : ColorCode488Env}
+CODES = {"surface": RotatedSurfaceCodeEnv, "color": ColorCodeEnv, "color488" : ColorCode488Env, "color4612" : ColorCode4612Env}
 TYPES = ("CX", "1q", "reset", "meas", "qubit")
 
 
