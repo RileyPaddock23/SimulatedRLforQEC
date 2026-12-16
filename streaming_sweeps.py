@@ -17,7 +17,7 @@ latency   In-situ steering advantage against a uniform update latency T, for bot
           (EDR_fixed - EDR_rl) / (EDR_fixed - EDR_opt), EDR_rl covering every cycle the
           hardware ran, probes included; logical failures per cycle.
 
-jump      Recovery from TLS jumps on the hardware-realistic drift of hardware_drift/: gate
+jump      Recovery from TLS jumps on the hardware-realistic drift (`hardware_env`): gate
           parameters at a stale calibration with Wu-rate random-walk drift, qubit parameters on
           the same walk plus `JumpDrift` events (default at 2.0, 3.5, 5.0 and 6.5 s; three
           qubit parameters each jump by +-1.5 tolerance). Interleave schedule; compares the
@@ -41,8 +41,10 @@ import time
 from multiprocessing import Pool
 
 import numpy as np
+import stim
 
-from hardware_drift.profile import HARDWARE_LATENCY_MS, JUMP_AMPLITUDE, hardware_env
+from code_envs.noise_envs_wu import JumpDrift, RandomWalkDrift, SumDrift
+from code_envs.qec_env import QECCodeEnv
 from rl_agent import AdamProbeSizer
 from run_experiment import CODES, SHOTS_PER_EPOCH_REF, make_agent
 from run_streaming_experiment import kind_latency, run_policy_shot, run_streaming_trial, steer_mask
@@ -62,8 +64,14 @@ DRIFTS = {"sinusoidal": dict(drift_profile="sinusoidal"), "1/f^2": dict(drift_pr
 LATENCIES_MS = (0, 1, 5, 20, 50)
 SCHEDULES = ("interleave", "wait")
 
-# jump experiment
-JUMP = JUMP_AMPLITUDE
+# jump experiment: hardware-realistic drift (hardware_env)
+EPOCH_S = CYCLES_PER_EPOCH * CYCLE_US * 1e-6
+# Slow drift of gate and qubit parameters: 1 tolerance rms per 6 h (Wu et al., arXiv:2610.11477)
+DRIFT_RMS_PER_SQRT_EPOCH = 1.0 * float(np.sqrt(EPOCH_S / (6 * 3600.0)))
+INITIAL_OFFSET, QUBIT_INITIAL_OFFSET = 1.0, 0.0  # stale calibration: rms offset of the gate / qubit optima
+JUMP, JUMPS_PER_EVENT = 1.5, 3  # TLS jumps on qubit parameters: size, and how many qubits jump together
+# Time from an update being computed to it acting on the hardware, per parameter kind (assumed)
+HARDWARE_LATENCY_MS = {"1q": 1.0, "reset": 1.0, "meas": 1.0, "qubit": 5.0, "2q": 10.0}
 JUMP_PROFILES = {  # name -> (default ms, per-kind ms)
     "uniform 1 ms": (1.0, {}),
     "hardware": (1.0, HARDWARE_LATENCY_MS),
@@ -87,6 +95,24 @@ SETTINGS = {}
 
 def init_worker(settings):
     SETTINGS.update(settings)
+
+
+def hardware_env(seed: int, total_s: float, jump_times_s=()) -> QECCodeEnv:
+    """
+    The hardware-realistic d=5 surface code: every parameter random-walks at the slow drift
+    rate from its (stale) calibration, and at each of `jump_times_s` (seconds) JUMPS_PER_EVENT
+    qubit parameters jump by +-JUMP.
+    """
+    max_epochs = int(np.ceil(total_s / EPOCH_S)) + 1  # the walk covers max_epochs + 1 epochs
+    walk = lambda: RandomWalkDrift(DRIFT_RMS_PER_SQRT_EPOCH, dt=1.0, max_epochs=max_epochs)
+    qubit_drift = walk()
+    if len(jump_times_s):
+        qubit_drift = SumDrift(walk(), JumpDrift([t / EPOCH_S for t in jump_times_s], JUMPS_PER_EVENT, JUMP))
+    circuit = stim.Circuit.generated("surface_code:rotated_memory_z", distance=DISTANCE, rounds=ROUNDS)
+    env = QECCodeEnv(circuit, drift=walk(), qubit_drift=qubit_drift, seed=seed, initial_offset=INITIAL_OFFSET,
+                     qubit_initial_offset=QUBIT_INITIAL_OFFSET)
+    env.distance, env.rounds = DISTANCE, ROUNDS  # as GeneratedCodeEnv has them
+    return env
 
 
 def make_env(drift: str, seed: int):

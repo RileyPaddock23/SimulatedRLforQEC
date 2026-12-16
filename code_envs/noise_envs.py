@@ -199,6 +199,49 @@ class Ar1Drift:
         return p_opt
 
 
+class PowerLawDrift:
+    """
+    1/f^alpha drift (0 <= alpha < 2) over the band [f_lo, f_hi] (cycles per epoch), built as a sum of
+    independent AR(1) (Ornstein-Uhlenbeck) components with correlation times log-spaced between
+    1 / (2 pi f_hi) and 1 / (2 pi f_lo), `per_decade` per decade, and variances v_k ~ tau_k^(alpha - 1)
+    summing to sigma^2. Unlike the ARMA filter, every component starts in its stationary state and is
+    sampled exactly on a grid of step dt (epochs), so the band can reach far below 1 / (run length)
+    with no burn-in. Flat below f_lo, 1/f^2 above f_hi. Linearly interpolated between samples.
+    """
+
+    def __init__(self, alpha: float, sigma: float, f_lo: float, f_hi: float, dt: float, max_epochs: float,
+                 per_decade: int = 3):
+        self.alpha, self.sigma, self.dt, self.max_epochs = float(alpha), float(sigma), float(dt), float(max_epochs)
+        n = max(2, int(np.ceil(per_decade * np.log10(f_hi / f_lo))) + 1)
+        self.taus = 1.0 / (2 * np.pi * np.logspace(np.log10(f_lo), np.log10(f_hi), n))
+        w = self.taus ** (self.alpha - 1.0)
+        self.variances = self.sigma ** 2 * w / w.sum()
+
+    def psd(self, f: np.ndarray) -> np.ndarray:
+        """One-sided power spectral density (variance per unit frequency, 1/epoch)."""
+        f = np.asarray(f, dtype=float)[..., None]
+        return np.sum(4 * self.variances * self.taus / (1 + (2 * np.pi * f * self.taus) ** 2), axis=-1)
+
+    def build(self, num_params: int, params_per_owner: int, rng: np.random.Generator) -> Callable[[float], np.ndarray]:
+        n = int(np.ceil(self.max_epochs / self.dt)) + 2
+        phi = np.exp(-self.dt / self.taus)[:, None]
+        sd = np.sqrt(self.variances)[:, None]
+        state = sd * rng.standard_normal((len(self.taus), num_params))
+        x = np.empty((n, num_params), dtype=np.float32)
+        x[0] = state.sum(axis=0)
+        for k in range(1, n):
+            state = phi * state + sd * np.sqrt(1 - phi ** 2) * rng.standard_normal(state.shape)
+            x[k] = state.sum(axis=0)
+        dt = self.dt
+
+        def p_opt(t: float) -> np.ndarray:
+            u = min(max(float(t), 0.0) / dt, n - 1.0)
+            i = min(int(u), n - 2)
+            f = u - i
+            return (1.0 - f) * x[i] + f * x[i + 1]
+        return p_opt
+
+
 def make_drift(profile: str, frequency: float, amplitude: float, alpha: float, white_fraction: float,
                sigma: float, common_fraction: float, max_epochs: int,
                ar1_tau_range: Tuple[float, float] = (1.0, 50.0), ar1_sigma_range: Tuple[float, float] = (0.3, 1.5)):

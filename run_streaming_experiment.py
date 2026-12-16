@@ -118,6 +118,9 @@ def run_streaming_trial(
     verbose: bool = True,
     mean_shot: bool = False,
     extra_policies: Optional[Dict[str, Union[np.ndarray, Callable[[float], np.ndarray]]]] = None,
+    decode: bool = True,
+    rebase_cycles: int = 256,
+    on_update: Optional[Callable[[RLControlAgent, int], None]] = None,
 ) -> Dict:
     """
     One single-shot run of the controller (see the module docstring). `latency` is in
@@ -140,6 +143,17 @@ def run_streaming_trial(
     controller would deploy, on the same drift with independent noise. The result's
     "windows" log the RL shot per candidate slice (end cycle, detection rate, logical
     failures, whether an update was in flight).
+
+    `decode=False` skips the real-time decoder (no logical failures; much faster), for runs
+    scored only on the excess error. `rebase_cycles` is passed to StreamingQECEnv (larger is
+    faster). `on_update(agent, n)`, if given, runs just before
+    update n is computed, e.g. to set a per-parameter agent.lr_mu from a gain schedule.
+
+    The result's "excess" is exact under the quadratic error model, per parameter, in error
+    budgets (env.curvature.sum(0) / env.error_budget per unit e^2), time-averaged over the
+    run: "run" what the hardware actually ran (probes included), "tracking" the loaded mean,
+    "probe" their difference, and "hold" the t=0 calibration (agent.mu at the start) left in
+    place on the same drift.
     """
     if schedule not in SCHEDULES:
         raise ValueError(f"unknown schedule '{schedule}' (use {SCHEDULES})")
@@ -147,7 +161,8 @@ def run_streaming_trial(
         raise ValueError("discard_cycles must be smaller than cycles_per_candidate")
     make = lambda k: StreamingQECEnv(env, cycles_per_epoch=cycles_per_epoch, drift_update_cycles=drift_update_cycles,
                                      window=window, commit=commit, num_streams=num_streams, seed=seed + k,
-                                     probe_interval=probe_interval)
+                                     probe_interval=probe_interval, decode=decode,
+                                     rebase_cycles=rebase_cycles)
     shots = {"rl": make(0)}
     policies = {"fixed": np.zeros(env.num_params, dtype=np.float32), "opt": env.get_drift_opt}
     if baselines:
@@ -170,6 +185,17 @@ def run_streaming_trial(
     hw_mu, hw_sigma = agent.mu.copy(), agent.sigma.copy()  # what the hardware registers hold
     pending = deque()  # (ready cycle per parameter, mu, sigma) of updates not yet fully loaded, oldest first
     counts = {"candidates": 0, "stale": 0, "hold_cycles": 0}
+
+    # Exact excess per parameter, accumulated as e^2 x cycles (p_opt at each block's midpoint)
+    unit = env.curvature.sum(axis=0) / env.error_budget
+    calibration = agent.mu.copy()
+    e2 = {k: np.zeros(env.num_params) for k in ("run", "tracking", "hold")}
+
+    def score(params, start, n):
+        p = env.get_drift_opt(rl.time_of(start + n / 2))
+        e2["run"] += n * (params - p) ** 2
+        e2["tracking"] += n * (hw_mu - p) ** 2
+        e2["hold"] += n * (calibration - p) ** 2
 
     # Tracking error over the parameters the agent steers and can see; frozen ones only drift away
     tracked = steered & rl.active_params
@@ -201,7 +227,7 @@ def run_streaming_trial(
     def checkpoint(final_readout: bool = False):
         p_opt = env.get_drift_opt(rl.t)
         for tag, shot in shots.items():
-            if final_readout:  # the real readout counts as the last probe
+            if final_readout and decode:  # the real readout counts as the last probe
                 shot.finish(hw_mu if tag in follows_mu else policies[tag])
             history[f"edr_{tag}"].append(acc[tag][0] / max(1, acc[tag][1]))
             history[f"failures_{tag}"].append(int(shot.logical_failures.sum()))
@@ -242,6 +268,7 @@ def run_streaming_trial(
             centers[k], sigmas[k] = hw_mu, hw_sigma
             cands[k] = hw_mu + hw_sigma * z[k]
             failures_before = int(rl.logical_failures.sum())
+            score(cands[k], rl.cycle, cycles_per_candidate)
             block = rl.run_cycles(cands[k], cycles_per_candidate)
             obs[k] = block.detection_events[discard_cycles:].mean(axis=(0, 1))
             add("rl", block)
@@ -251,6 +278,8 @@ def run_streaming_trial(
             windows["failures"].append(int(rl.logical_failures.sum()) - failures_before)
             windows["stale"].append(bool(pending))
         # The update is computed now and reaches each parameter's register `latency` cycles later
+        if on_update is not None:
+            on_update(agent, len(traj["mu"]))
         agent.update(cands, obs, centers=centers, sigmas=sigmas)
         if probe_sizer is not None:
             probe_sizer(agent)
@@ -260,6 +289,7 @@ def run_streaming_trial(
                 land_ready()
                 n = int(ready) - rl.cycle
                 if n > 0:
+                    score(hw_mu, rl.cycle, n)
                     block = rl.run_cycles(hw_mu.copy(), n)
                     add("rl", block)
                     acc_mean_policy[0] += float(block.detection_events.sum()) / rl.num_detectors
@@ -298,7 +328,12 @@ def run_streaming_trial(
     s["hold_fraction"] = counts["hold_cycles"] / max(1, rl.cycle)
     s["cycles"] = rl.cycle
     s["epochs"] = rl.t
-    return {"summary": s, "history": history, "windows": windows,
+    scored = max(1.0, counts["candidates"] * cycles_per_candidate + counts["hold_cycles"])
+    excess = {k: unit * v / scored for k, v in e2.items()}
+    excess["probe"] = excess["run"] - excess["tracking"]
+    for k, v in excess.items():
+        s[f"excess_{k}"] = float(v.sum())
+    return {"summary": s, "history": history, "windows": windows, "excess": {k: v.tolist() for k, v in excess.items()},
             "trajectory": {k: np.asarray(v).tolist() for k, v in traj.items()}}
 
 

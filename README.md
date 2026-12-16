@@ -16,7 +16,9 @@ An RL agent keeps a rotated surface code's control parameters calibrated while t
 | `run_streaming_experiment.py` | Streaming counterpart of `run_experiment.py`: the agent controls one long shot, decoded in real time, with each update landing some latency after its batch (`--schedule wait` holds the mean meanwhile, `interleave` keeps probing). `--report` runs the 1 s report preset with the RL-mean and reachable-Optimal shots; `--replot` redraws a saved run. |
 | `streaming_sweeps.py` | Sweeps of the full streaming controller. `latency`: in-situ steering advantage against update latency, interleave vs. wait. `jump`: recovery from TLS jumps under the hardware-realistic drift, for several probe-width rules and per-kind latency profiles. Plots in `figures/streaming/`. |
 | `streaming_schedule_sweep.py` | Decoder-free streaming loop scored on the exact excess error: batch size × cycles per candidate × drift period (`loop`), frozen-time gradient quality (`cosine`), and one schedule over several drift periods (`long`). Plots via `analytics/plot_schedule_sweep.py`. |
-| `hardware_drift/` | Hardware-realistic drift (slow random walk, stale calibration, TLS jumps) and the parameter choices behind it. See [hardware_drift/README.md](hardware_drift/README.md). |
+| `code_envs/noise_envs_wu.py` | Hardware-realistic drift from the calibration record of Wu et al. ([arXiv:2610.11477](https://arxiv.org/abs/2610.11477)): `RandomWalkDrift`, `JumpDrift` (TLS jumps), `SumDrift`, and `wu_profile` / `install_wu`, which give every parameter its class's drift rate and stale-calibration offset. The module docstring derives the conversion from the paper's physical units to tolerance units ("rel" scaling). |
+| `analytics/a_priori.py` | Predictions made before any closed-loop run, from the detector error model: each parameter's gradient response and measurement noise (`response_constants`, cached in `runs/a_priori/`), a per-parameter learning-rate schedule (`gain_schedule`), and the predicted cost of holding vs. steering each parameter with the selection mask that follows (`predict`). |
+| `selective_sweep.py` | One streaming run per call under Wu drift: steer every candidate parameter (`--arm all`) or only those predicted to pay (`--arm selected`), decoder off, scored on the exact excess error against holding the calibration. Writes measured and predicted excess per class to one JSON, for array jobs. |
 | `minimal_control_env.py` | Single-parameter control model and the analytic bounds. |
 | `run_minimal_experiment.py` | Checks the analytic results against the minimal model. |
 
@@ -135,7 +137,20 @@ The fixed LER of about 0.4 means the default drift (2 tolerances on every gate a
 
 ### Streaming and hardware-realistic drift
 
-`run_streaming_experiment.py` runs the agent inside one long memory experiment (`code_envs/streaming_env.py`), with each update landing `--latency-cycles` cycles after its batch; `streaming_sweeps.py` builds on it. [`hardware_drift/`](hardware_drift/README.md) defines slower, hardware-scale drift and documents the values chosen.
+`run_streaming_experiment.py` runs the agent inside one long memory experiment (`code_envs/streaming_env.py`), with each update landing `--latency-cycles` cycles after its batch; `streaming_sweeps.py` builds on it. With `decode=False`, `run_streaming_trial` skips the real-time decoder, and every run reports the exact excess physical error per parameter (in error budgets): what the hardware ran, the loaded mean, the probes, and the t=0 calibration held on the same drift.
+
+#### Selective steering under Wu-matched drift
+
+`code_envs/noise_envs_wu.py` replaces the sweep drift with per-class rates taken from Wu et al.: a random walk at the noise-corrected drift rate plus a static offset N(0, σ_cal² + D·t_cal) from a calibration `t_cal` hours old. Gate slot 0 / 1 of a 2q gate is CZ coupling / CZ dynamic phase, of a 1q gate DRAG / π amplitude, and the qubit parameter is f01. Reset and readout parameters don't drift. Only the "rel" scaling is implemented (drift costs the same share of the base error on our device as on theirs), which matches the relative error model. Under these magnitudes the optimum barely moves within a run, so steering is mostly about removing a stale, noisy calibration.
+
+`analytics/a_priori.py` predicts, for each parameter, the excess of holding its calibration and of steering it, from its prior offset variance, drift rate and the noise of one update's gradient. A parameter is selected when steering is predicted to cost less. The agent is still the PEPG gradient agent. Each parameter's step uses the a-priori gain schedule, `lr_i(n) = g_i(n) / k_i`, so update n moves it a fraction `g_i(n)` of the way toward its measured optimum.
+
+```bash
+python selective_sweep.py --arm selected --seed 1 --cycles 1e8
+python selective_sweep.py --arm all --seed 1 --cycles 1e8 --latency 2q=10000,qubit=5000,1q=1000
+```
+
+On the d=5 surface code at scale 8e-4 with a 30-minute-old calibration and 1e8-cycle runs, the prediction is 8.71 budgets for holding the calibration, 5.20 for steering every candidate and 4.84 for steering the selected set (the 160 CZ parameters). The shot-noise realization alone moves the measured excess by about a budget, so compare arms on the same seed over several seeds. A 1e8-cycle run takes about 15 minutes on one core at d=5.
 
 ### Minimal single-parameter model
 
